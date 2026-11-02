@@ -1,24 +1,9 @@
-/*
- * First tab stop on the page, off-screen until focused. It does not navigate:
- * the hash is the tool router, so a real jump to #panels would be rewritten to
- * a tool id by selectFromHash. app.js moves focus instead.
- */
-.skip-link {
-  position: fixed; top: 1rem; left: 1rem; z-index: 20;
-  padding: .6rem 1rem; border-radius: 10px;
-  background: var(--accent); color: #fff; text-decoration: none;
-  transform: translateY(-300%);
-}
-.skip-link:focus { transform: none; }
-
 /* Live regions that carry a message for a screen reader and nothing for the eye. */
 .sr-only {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
   clip-path: inset(50%); white-space: nowrap;
 }
 
-.app { padding-block: clamp(24px, 5vw, 56px); }
-.nav-title { font-family: var(--font-mono); color: var(--ink-mute); font-size: .9rem; }
 
 .dropzone {
   border: 2px dashed var(--glass-brd);
