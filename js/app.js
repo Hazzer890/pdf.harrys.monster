@@ -3,7 +3,7 @@ import { init as initMerge } from './tools/merge.js';
 import { init as initRotate } from './tools/rotate.js';
 import { init as initReorder } from './tools/reorder.js';
 import { init as initSplit } from './tools/split.js';
-import { init as initA4 } from './tools/a4.js';
+import { init as initResize } from './tools/resize.js';
 import { init as initImages } from './tools/images.js';
 import { init as initConvert } from './tools/convert.js';
 import { init as initCompress } from './tools/compress.js';
@@ -55,7 +55,7 @@ function init() {
   initRotate();
   initReorder();
   initSplit();
-  initA4();
+  initResize();
   initImages();
   initConvert();
   initCompress();

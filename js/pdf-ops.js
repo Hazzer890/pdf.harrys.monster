@@ -1,6 +1,13 @@
 import { PDFDocument, degrees } from '../vendor/pdf-lib.esm.min.js';
 
-export const A4 = [595.276, 841.890];
+/** Paper sizes in points, short side first. */
+export const PAGE_SIZES = {
+  a4: [595.276, 841.890],
+  a3: [841.890, 1190.551],
+  a5: [419.528, 595.276],
+  letter: [612, 792],
+  legal: [612, 1008],
+};
 
 /**
  * True when the bytes do not end in a PDF trailer.
@@ -143,20 +150,67 @@ export async function reorderPdf(buf, order) {
   return out.save();
 }
 
-export async function resizeToA4(buf) {
+/**
+ * A page's size the way a viewer shows it: the crop box, turned by /Rotate.
+ * Returns [width, height, rotation], rotation normalised to [0, 360).
+ */
+function viewed(page) {
+  const { width, height } = page.getCropBox();
+  const r = ((page.getRotation().angle % 360) + 360) % 360;
+  return r % 180 ? [height, width, r] : [width, height, r];
+}
+
+/** Draw `src` scaled to fit and centred in the cell, turned the way it is viewed. */
+async function placePage(out, sheet, src, cx, cy, cw, ch) {
+  const c = src.getCropBox();
+  const [vw, vh, r] = viewed(src);
+  // embedPages defers the real work to save(), so a page with no content
+  // stream must be detected here rather than caught. A blank page in the
+  // source takes a blank slot instead of failing the whole document. So does
+  // one with nothing visible, which would otherwise be drawn at a NaN scale.
+  if (!src.node.Contents() || !(vw > 0 && vh > 0)) return;
+  const [emb] = await out.embedPages([src],
+    [{ left: c.x, bottom: c.y, right: c.x + c.width, top: c.y + c.height }]);
+  const s = Math.min(cw / vw, ch / vh);
+  const W = vw * s;
+  const H = vh * s;
+  // /Rotate is clockwise and drawPage's rotate is anticlockwise about the
+  // drawn page's own origin, so the origin moves to whichever corner of the
+  // fitted box the stored bottom-left corner ends up in.
+  sheet.drawPage(emb, {
+    x: cx + (cw - W) / 2 + (r === 180 || r === 270 ? W : 0),
+    y: cy + (ch - H) / 2 + (r === 90 || r === 180 ? H : 0),
+    width: c.width * s,
+    height: c.height * s,
+    rotate: degrees(-r),
+  });
+}
+
+/**
+ * Lay every page onto sheets of a standard size, one or two pages per sheet.
+ * The first page on a sheet picks its orientation: one per sheet follows the
+ * page, two per sheet turns against it so both halves keep the page's shape.
+ */
+export async function resizePdf(buf, { size, perSheet = 1 }) {
+  // Both arrive from a <select>, so perSheet may be a string.
+  if (!Object.hasOwn(PAGE_SIZES, size)) throw new Error('Unknown page size.');
+  const n = Number(perSheet);
+  if (n !== 1 && n !== 2) throw new Error('Pages per sheet must be 1 or 2.');
+  const [short, long] = PAGE_SIZES[size];
   const doc = await loadPdf(buf);
   const out = await PDFDocument.create();
-  for (const index of doc.getPageIndices()) {
-    const page = out.addPage([...A4]);
-    // embedPdf defers the real work to save(), so a page with no content
-    // stream must be detected here rather than caught. A blank page in the
-    // source becomes a blank A4 page instead of failing the whole document.
-    if (!doc.getPage(index).node.Contents()) continue;
-    const [emb] = await out.embedPdf(doc, [index]);
-    const scale = Math.min(A4[0] / emb.width, A4[1] / emb.height);
-    const w = emb.width * scale;
-    const h = emb.height * scale;
-    page.drawPage(emb, { x: (A4[0] - w) / 2, y: (A4[1] - h) / 2, width: w, height: h });
+  const pages = doc.getPages();
+  for (let i = 0; i < pages.length; i += n) {
+    const [vw, vh] = viewed(pages[i]);
+    const landscape = (vw > vh) !== (n === 2);
+    const [w, h] = landscape ? [long, short] : [short, long];
+    const sheet = out.addPage([w, h]);
+    const cells = n === 1 ? [[0, 0, w, h]]
+      : landscape ? [[0, 0, w / 2, h], [w / 2, 0, w / 2, h]]   // left, right
+      : [[0, h / 2, w, h / 2], [0, 0, w, h / 2]];              // top, bottom
+    for (let k = 0; k < n && i + k < pages.length; k++) {
+      await placePage(out, sheet, pages[i + k], ...cells[k]);
+    }
   }
   return out.save();
 }

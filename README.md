@@ -1,6 +1,6 @@
 # PDF tools
 
-A browser-based PDF toolkit: merge, split, compress, rotate, reorder, sign, resize to A4, convert images to PDF, and convert PDF pages to PNG/JPG.
+A browser-based PDF toolkit: merge, split, compress, rotate, reorder, sign, resize to standard page sizes, convert images to PDF, and convert PDF pages to PNG/JPG.
 
 Everything runs client-side. No file ever leaves your device, there is no backend and no upload.
 

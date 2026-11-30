@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { PDFDocument, StandardFonts, degrees } from '../vendor/pdf-lib.esm.min.js';
 import {
   loadPdf, splitRanges, mergePdfs, splitPdf, rotatePdf, reorderPdf,
-  resizeToA4, signaturePlacement, stampSignature, looksTruncated, A4,
+  resizePdf, signaturePlacement, stampSignature, looksTruncated, PAGE_SIZES,
 } from '../js/pdf-ops.js';
 
 async function makePdf(pageCount, size = [400, 600]) {
@@ -153,35 +153,98 @@ test('rotatePdf rejects a fractional page number with the range message', async 
     /Page range must be between 1 and 3/);
 });
 
-test('resizeToA4 produces A4 pages from any input size', async () => {
+/** Pages with content, so they are embeddable. spec: [w, h, rotate?, cropBox?] */
+async function makeDrawn(specs) {
   const doc = await PDFDocument.create();
-  // Pages need a content stream to be embeddable, so draw something.
-  for (const size of [[200, 200], [1200, 400]]) {
-    doc.addPage(size).drawRectangle({ x: 10, y: 10, width: 50, height: 50 });
+  for (const [w, h, rot = 0, crop] of specs) {
+    const p = doc.addPage([w, h]);
+    p.drawRectangle({ x: 10, y: 10, width: 50, height: 50 });
+    p.setRotation(degrees(rot));
+    if (crop) p.setCropBox(...crop);
   }
-  const out = await resizeToA4(await doc.save());
-  for (const page of (await PDFDocument.load(out)).getPages()) {
-    assert.equal(Math.round(page.getWidth()), Math.round(A4[0]));
-    assert.equal(Math.round(page.getHeight()), Math.round(A4[1]));
+  return doc.save();
+}
+
+const dims = async bytes => (await PDFDocument.load(bytes)).getPages()
+  .map(p => [Math.round(p.getWidth()), Math.round(p.getHeight())]);
+
+test('resizePdf gives each standard size', async () => {
+  const src = await makeDrawn([[200, 300]]);
+  const expected = { a4: [595, 842], a3: [842, 1191], a5: [420, 595], letter: [612, 792], legal: [612, 1008] };
+  assert.deepEqual(Object.keys(PAGE_SIZES), Object.keys(expected));
+  for (const [size, wh] of Object.entries(expected)) {
+    const out = await resizePdf(src, { size });
+    assert.deepEqual(await dims(out), [wh], size);
     // Right page size but no content is exactly how a resize tool fails.
-    const contents = page.node.Contents();
+    const contents = (await PDFDocument.load(out)).getPage(0).node.Contents();
     assert.ok(contents && contents.size() > 0,
       'resized page has no /Contents — the source page was never embedded');
   }
 });
 
-test('resizeToA4 keeps a contentless page as a blank A4 page', async () => {
+test('resizePdf follows the page\'s orientation', async () => {
+  const out = await resizePdf(await makeDrawn([[1200, 400], [200, 200]]), { size: 'a4' });
+  assert.deepEqual(await dims(out), [[842, 595], [595, 842]]);
+});
+
+test('resizePdf turns a rotated page upright', async () => {
+  // Stored portrait, viewed landscape: the sheet must follow the view, and
+  // the flag must not survive, or a viewer would turn the page a second time.
+  const out = await resizePdf(
+    await makeDrawn([[400, 700, 90], [400, 700, -90], [400, 700, 180]]), { size: 'a4' });
+  assert.deepEqual(await dims(out), [[842, 595], [842, 595], [595, 842]]);
+  for (const page of (await PDFDocument.load(out)).getPages()) {
+    assert.equal(page.getRotation().angle, 0);
+  }
+});
+
+test('resizePdf sizes by the crop box', async () => {
+  // A square media box cropped to a landscape strip is a landscape page.
+  const out = await resizePdf(await makeDrawn([[600, 600, 0, [0, 0, 400, 200]]]), { size: 'a4' });
+  assert.deepEqual(await dims(out), [[842, 595]]);
+});
+
+test('resizePdf keeps a contentless page as a blank page', async () => {
   const doc = await PDFDocument.create();
   doc.addPage([200, 200]);                                    // no content stream
   doc.addPage([300, 300]).drawRectangle({ x: 5, y: 5, width: 20, height: 20 });
-  const out = await resizeToA4(await doc.save());
+  const out = await resizePdf(await doc.save(), { size: 'a4' });
   const pages = (await PDFDocument.load(out)).getPages();
   assert.equal(pages.length, 2);
-  assert.equal(Math.round(pages[0].getWidth()), Math.round(A4[0]));
+  assert.equal(Math.round(pages[0].getWidth()), 595);
   // The blank page stays blank, and the drawn one is still distinguishable
   // from it — otherwise "keeps it blank" would also pass for "drops everything".
   assert.ok(!pages[0].node.Contents(), 'the contentless page gained content');
   assert.ok(pages[1].node.Contents()?.size() > 0, 'the drawn page lost its content');
+});
+
+test('resizePdf puts two pages on each sheet', async () => {
+  // perSheet as a string, the way a DOM value arrives. Three pages: the odd
+  // one out still gets a sheet.
+  const out = await resizePdf(
+    await makeDrawn([[400, 700], [400, 700], [400, 700]]), { size: 'a4', perSheet: '2' });
+  assert.deepEqual(await dims(out), [[842, 595], [842, 595]]);
+});
+
+test('resizePdf stacks landscape pages two per sheet', async () => {
+  const out = await resizePdf(
+    await makeDrawn([[700, 400], [700, 400]]), { size: 'a3', perSheet: 2 });
+  assert.deepEqual(await dims(out), [[842, 1191]]);
+});
+
+test('resizePdf gives a zero-area page a blank slot', async () => {
+  const out = await resizePdf(await makeDrawn([[400, 700, 0, [0, 0, 0, 0]]]), { size: 'a4' });
+  const pages = (await PDFDocument.load(out)).getPages();
+  assert.equal(pages.length, 1);
+  assert.ok(!pages[0].node.Contents(), 'a page with nothing visible was drawn at a NaN scale');
+});
+
+test('resizePdf rejects a bad size or layout', async () => {
+  const src = await makeDrawn([[200, 300]]);
+  await assert.rejects(() => resizePdf(src, { size: 'a9' }), /Unknown page size/);
+  // 'toString' is on every object's prototype: a plain lookup would find it.
+  await assert.rejects(() => resizePdf(src, { size: 'toString' }), /Unknown page size/);
+  await assert.rejects(() => resizePdf(src, { size: 'a4', perSheet: 3 }), /Pages per sheet must be 1 or 2/);
 });
 
 test('signaturePlacement passes an unrotated page straight through', () => {

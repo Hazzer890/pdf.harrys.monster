@@ -69,7 +69,7 @@ window.track=function(n,p){send({t:'custom',name:n,props:p})};
         <button class="tool-btn" role="tab" id="tab-sign" aria-controls="panel-sign" data-tool="sign" tabindex="-1">Sign PDF</button>
         <button class="tool-btn" role="tab" id="tab-rotate" aria-controls="panel-rotate" data-tool="rotate" tabindex="-1">Rotate PDF</button>
         <button class="tool-btn" role="tab" id="tab-reorder" aria-controls="panel-reorder" data-tool="reorder" tabindex="-1">Change page order</button>
-        <button class="tool-btn" role="tab" id="tab-a4" aria-controls="panel-a4" data-tool="a4" tabindex="-1">Resize to A4</button>
+        <button class="tool-btn" role="tab" id="tab-resize" aria-controls="panel-resize" data-tool="resize" tabindex="-1">Resize pages</button>
       </nav>
 
       <div class="tool-panels" id="panels" tabindex="-1">
@@ -122,9 +122,9 @@ window.track=function(n,p){send({t:'custom',name:n,props:p})};
           <div class="panel-body"></div>
           <p class="panel-error" role="alert"></p>
         </section>
-        <section class="panel glass" id="panel-a4" role="tabpanel" aria-labelledby="tab-a4" hidden>
-          <h2>Resize to A4</h2>
-          <p class="panel-sub">Convert every page to A4 (595 × 842 pt), scaled to fit while keeping aspect ratio.</p>
+        <section class="panel glass" id="panel-resize" role="tabpanel" aria-labelledby="tab-resize" hidden>
+          <h2>Resize pages</h2>
+          <p class="panel-sub">Convert every page to a standard paper size, scaled to fit while keeping its shape. The double sizes put two pages on each sheet.</p>
           <div class="panel-body"></div>
           <p class="panel-error" role="alert"></p>
         </section>
