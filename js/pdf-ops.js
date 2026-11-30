@@ -151,38 +151,45 @@ export async function reorderPdf(buf, order) {
 }
 
 /**
- * A page's size the way a viewer shows it: the crop box, turned by /Rotate.
- * Returns [width, height, rotation], rotation normalised to [0, 360).
+ * How a viewer shows a page: the crop box, clipped to the media box and turned
+ * by /Rotate. `box` is the visible part in the page's own coordinates, `w` and
+ * `h` its stored size, `vw` and `vh` its size once turned.
  */
-function viewed(page) {
-  const { width, height } = page.getCropBox();
-  const r = ((page.getRotation().angle % 360) + 360) % 360;
-  return r % 180 ? [height, width, r] : [width, height, r];
+function viewOf(page) {
+  const c = page.getCropBox();
+  const m = page.getMediaBox();
+  const box = {
+    left: Math.max(c.x, m.x),
+    bottom: Math.max(c.y, m.y),
+    right: Math.min(c.x + c.width, m.x + m.width),
+    top: Math.min(c.y + c.height, m.y + m.height),
+  };
+  const w = box.right - box.left;
+  const h = box.top - box.bottom;
+  const angle = page.getRotation().angle;
+  // Anything but a quarter turn is malformed, and viewers leave the page as it
+  // is stored. Normalised to [0, 360): a malformed PDF can carry a negative one.
+  const r = angle % 90 ? 0 : ((angle % 360) + 360) % 360;
+  const [vw, vh] = r % 180 ? [h, w] : [w, h];
+  // A page with no content stream cannot be embedded, and one with nothing
+  // visible would be drawn at a NaN scale. Both take a blank slot instead.
+  return { page, box, w, h, vw, vh, r, drawable: !!page.node.Contents() && w > 0 && h > 0 };
 }
 
-/** Draw `src` scaled to fit and centred in the cell, turned the way it is viewed. */
-async function placePage(out, sheet, src, cx, cy, cw, ch) {
-  const c = src.getCropBox();
-  const [vw, vh, r] = viewed(src);
-  // embedPages defers the real work to save(), so a page with no content
-  // stream must be detected here rather than caught. A blank page in the
-  // source takes a blank slot instead of failing the whole document. So does
-  // one with nothing visible, which would otherwise be drawn at a NaN scale.
-  if (!src.node.Contents() || !(vw > 0 && vh > 0)) return;
-  const [emb] = await out.embedPages([src],
-    [{ left: c.x, bottom: c.y, right: c.x + c.width, top: c.y + c.height }]);
-  const s = Math.min(cw / vw, ch / vh);
-  const W = vw * s;
-  const H = vh * s;
+/** Draw an embedded page scaled to fit and centred in the cell, turned the way it is viewed. */
+function placePage(sheet, v, cx, cy, cw, ch) {
+  const s = Math.min(cw / v.vw, ch / v.vh);
+  const W = v.vw * s;
+  const H = v.vh * s;
   // /Rotate is clockwise and drawPage's rotate is anticlockwise about the
   // drawn page's own origin, so the origin moves to whichever corner of the
   // fitted box the stored bottom-left corner ends up in.
-  sheet.drawPage(emb, {
-    x: cx + (cw - W) / 2 + (r === 180 || r === 270 ? W : 0),
-    y: cy + (ch - H) / 2 + (r === 90 || r === 180 ? H : 0),
-    width: c.width * s,
-    height: c.height * s,
-    rotate: degrees(-r),
+  sheet.drawPage(v.emb, {
+    x: cx + (cw - W) / 2 + (v.r === 180 || v.r === 270 ? W : 0),
+    y: cy + (ch - H) / 2 + (v.r === 90 || v.r === 180 ? H : 0),
+    width: v.w * s,
+    height: v.h * s,
+    rotate: degrees(-v.r),
   });
 }
 
@@ -199,18 +206,21 @@ export async function resizePdf(buf, { size, perSheet = 1 }) {
   const [short, long] = PAGE_SIZES[size];
   const doc = await loadPdf(buf);
   const out = await PDFDocument.create();
-  const pages = doc.getPages();
-  for (let i = 0; i < pages.length; i += n) {
-    const [vw, vh] = viewed(pages[i]);
-    const landscape = (vw > vh) !== (n === 2);
+  const views = doc.getPages().map(viewOf);
+  // One call for the whole document. Each call copies the fonts and images its
+  // pages use afresh, so embedding page by page gives every page its own copy
+  // of a shared logo and the file comes out many times the size it went in.
+  const drawable = views.filter(v => v.drawable);
+  const embedded = await out.embedPages(drawable.map(v => v.page), drawable.map(v => v.box));
+  drawable.forEach((v, i) => { v.emb = embedded[i]; });
+  for (let i = 0; i < views.length; i += n) {
+    const landscape = (views[i].vw > views[i].vh) !== (n === 2);
     const [w, h] = landscape ? [long, short] : [short, long];
     const sheet = out.addPage([w, h]);
     const cells = n === 1 ? [[0, 0, w, h]]
       : landscape ? [[0, 0, w / 2, h], [w / 2, 0, w / 2, h]]   // left, right
       : [[0, h / 2, w, h / 2], [0, 0, w, h / 2]];              // top, bottom
-    for (let k = 0; k < n && i + k < pages.length; k++) {
-      await placePage(out, sheet, pages[i + k], ...cells[k]);
-    }
+    views.slice(i, i + n).forEach((v, k) => { if (v.emb) placePage(sheet, v, ...cells[k]); });
   }
   return out.save();
 }

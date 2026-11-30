@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PDFDocument, StandardFonts, degrees } from '../vendor/pdf-lib.esm.min.js';
+import { PDFArray, PDFDocument, PDFName, StandardFonts, decodePDFRawStream, degrees } from '../vendor/pdf-lib.esm.min.js';
 import {
   loadPdf, splitRanges, mergePdfs, splitPdf, rotatePdf, reorderPdf,
   resizePdf, signaturePlacement, stampSignature, looksTruncated, PAGE_SIZES,
@@ -245,6 +245,121 @@ test('resizePdf rejects a bad size or layout', async () => {
   // 'toString' is on every object's prototype: a plain lookup would find it.
   await assert.rejects(() => resizePdf(src, { size: 'toString' }), /Unknown page size/);
   await assert.rejects(() => resizePdf(src, { size: 'a4', perSheet: 3 }), /Pages per sheet must be 1 or 2/);
+});
+
+/**
+ * Where each source page landed on each output sheet, read back from the
+ * sheet's own drawing operators. Per sheet: its size and one entry per drawn
+ * page, with the part of the source that was embedded (`box`), where that
+ * part's stored bottom-left and bottom-right corners ended up (`bl`, `br`),
+ * and its bounds on the sheet.
+ */
+async function drawn(bytes) {
+  const doc = await PDFDocument.load(bytes);
+  const nums = arr => arr.asArray().map(n => n.asNumber());
+  const apply = ([a, b, c, d, e, f], [x, y]) => [a * x + c * y + e, b * x + d * y + f];
+  return doc.getPages().map(page => {
+    // Not normalizedEntries(): that wraps the page in q/Q streams of its own.
+    const contents = page.node.Contents();
+    const streams = !contents ? []
+      : contents instanceof PDFArray ? contents.asArray().map(ref => doc.context.lookup(ref))
+      : [contents];
+    const tokens = streams
+      .map(stream => new TextDecoder('latin1').decode(decodePDFRawStream(stream).decode()))
+      .join('\n').split(/\s+/);
+    const draws = [];
+    let cms = [];
+    tokens.forEach((tok, i) => {
+      if (tok === 'q') cms = [];
+      if (tok === 'cm') cms.push(tokens.slice(i - 6, i).map(Number));
+      if (tok !== 'Do') return;
+      const form = page.node.Resources().lookup(PDFName.of('XObject')).lookup(PDFName.of(tokens[i - 1].slice(1))).dict;
+      const box = nums(form.lookup(PDFName.of('BBox')));
+      // A later cm applies first, and the form's own /Matrix before any of them.
+      const at = p => cms.reduceRight((q, m) => apply(m, q), apply(nums(form.lookup(PDFName.of('Matrix'))), p));
+      const [l, b, r, t] = box;
+      const corners = [[l, b], [r, b], [l, t], [r, t]].map(at);
+      const xs = corners.map(c => c[0]);
+      const ys = corners.map(c => c[1]);
+      draws.push({
+        box, bl: corners[0], br: corners[1],
+        x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys),
+      });
+    });
+    return { w: page.getWidth(), h: page.getHeight(), draws };
+  });
+}
+
+const near = (a, b) => Math.abs(a - b) < 0.01;
+
+test('resizePdf draws a rotated page the way it is viewed', async () => {
+  // Where a clockwise /Rotate leaves the stored bottom-left corner.
+  const corner = { 0: ['x0', 'y0'], 90: ['x0', 'y1'], 180: ['x1', 'y1'], 270: ['x1', 'y0'] };
+  for (const [rot, [cx, cy]] of Object.entries(corner)) {
+    // Crop origin off (0, 0): every offset has to be measured from the crop box.
+    const src = await makeDrawn([[400, 700, Number(rot), [50, 100, 300, 500]]]);
+    const [{ w, h, draws: [d] }] = await drawn(await resizePdf(src, { size: 'a4' }));
+    assert.deepEqual(d.box, [50, 100, 350, 600], `rotate ${rot}: embedded the wrong part of the page`);
+    assert.ok(near(d.bl[0], d[cx]) && near(d.bl[1], d[cy]), `rotate ${rot}: page is turned the wrong way`);
+    assert.ok(near(d.x0 + d.x1, w) && near(d.y0 + d.y1, h), `rotate ${rot}: not centred`);
+    assert.ok(d.x0 > -0.01 && d.y0 > -0.01, `rotate ${rot}: falls off the sheet`);
+    assert.ok(near(d.x0, 0) || near(d.y0, 0), `rotate ${rot}: not scaled to fit`);
+    const [vw, vh] = rot % 180 ? [500, 300] : [300, 500];
+    assert.ok(near((d.x1 - d.x0) / (d.y1 - d.y0), vw / vh), `rotate ${rot}: stretched`);
+  }
+});
+
+test('resizePdf keeps each page in its own half of the sheet', async () => {
+  const side = await drawn(await resizePdf(
+    await makeDrawn([[400, 700], [400, 700], [400, 700]]), { size: 'a4', perSheet: 2 }));
+  assert.deepEqual(side.map(s => s.draws.length), [2, 1]);
+  const mid = side[0].w / 2;
+  const [left, right] = side[0].draws;
+  assert.ok(near(left.x0 + left.x1, mid), 'first page is not centred in the left half');
+  assert.ok(near(right.x0 + right.x1, 3 * mid), 'second page is not centred in the right half');
+  assert.ok(left.x0 > -0.01 && left.x1 < mid + 0.01 && right.x0 > mid - 0.01, 'pages overlap or cross the fold');
+  assert.ok(side[1].draws[0].x1 < mid + 0.01, 'the odd last page is not on the left');
+
+  const [stack] = await drawn(await resizePdf(
+    await makeDrawn([[700, 400], [700, 400]]), { size: 'a3', perSheet: 2 }));
+  const [top, bottom] = stack.draws;
+  assert.ok(top.y0 > stack.h / 2 - 0.01, 'first page is not in the top half');
+  assert.ok(bottom.y0 > -0.01 && bottom.y1 < stack.h / 2 + 0.01, 'second page is not in the bottom half');
+});
+
+test('resizePdf clips a crop box to the media box', async () => {
+  // A viewer shows the overlap of the two. This crop box alone is landscape
+  // and reaches past every edge; the page a person sees is the portrait media box.
+  const src = await makeDrawn([[400, 566, 0, [-300, -100, 1000, 700]]]);
+  const [{ w, h, draws: [d] }] = await drawn(await resizePdf(src, { size: 'a4' }));
+  assert.deepEqual([Math.round(w), Math.round(h)], [595, 842]);
+  assert.deepEqual(d.box, [0, 0, 400, 566]);
+});
+
+test('resizePdf leaves a page with a malformed rotate flag unturned', async () => {
+  // Not a quarter turn. Viewers ignore it, and pdf-lib's own setter refuses it.
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([400, 700]);
+  page.drawRectangle({ x: 10, y: 10, width: 50, height: 50 });
+  page.node.set(PDFName.of('Rotate'), doc.context.obj(45));
+  const [{ w, h, draws: [d] }] = await drawn(await resizePdf(await doc.save(), { size: 'a4' }));
+  assert.deepEqual([Math.round(w), Math.round(h)], [595, 842]);
+  assert.ok(near(d.bl[0], d.x0) && near(d.bl[1], d.y0) && near(d.br[0], d.x1) && near(d.br[1], d.y0),
+    'the page was drawn at an angle');
+});
+
+test('resizePdf does not copy a shared image once per page', async () => {
+  const doc = await PDFDocument.create();
+  const img = await doc.embedPng(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+  for (let i = 0; i < 5; i++) doc.addPage([400, 700]).drawImage(img, { x: 10, y: 10, width: 50, height: 50 });
+  const src = await doc.save();
+  const images = async bytes => (await PDFDocument.load(bytes)).context.enumerateIndirectObjects()
+    .filter(([, o]) => o.dict?.get(PDFName.of('Subtype')) === PDFName.of('Image')).length;
+  assert.ok(await images(src) > 0, 'the fixture has no image to share');
+  // A logo on every page of a long document: copied per page, the download
+  // comes out many times the size of the file that went in.
+  assert.equal(await images(await resizePdf(src, { size: 'a4' })), await images(src));
 });
 
 test('signaturePlacement passes an unrotated page straight through', () => {
